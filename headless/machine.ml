@@ -36,10 +36,12 @@ let executable t kind event =
   let key=if kind="host_result"then
     match List.assoc_opt "host_result_raw" event with Some(C.VStr id::_)->kind^"\000"^id|_->invalid_arg"missing result id"
     else kind in
-  let part=need("unhandled event "^kind)(List.assoc_opt key t.bundle.parts)in
+  let part,digest=need("unhandled event "^kind)(List.assoc_opt key t.bundle.parts)in
   match t.active with Some active when active.key=part->active|_->
   t.active<-None;Gc.full_major();
   let wasm=Common.read_file ~limit:16777216(safe_part_path t.directory part)in
+  (* the bytes read, not the file: it may change in between *)
+  Common.check(Common.sha wasm=digest)("bundle part is not the one that was exported: "^part);
   (* Never deserialize untrusted .cwasm machine code from the bundle directory;
      only use an explicitly configured operator cache directory. *)
   let cache_dir=match Sys.getenv_opt "OL_HOST_CACHE" with Some d when d <> "" -> Some d | _ -> None in

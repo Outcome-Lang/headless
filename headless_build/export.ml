@@ -19,19 +19,19 @@ let ()=
       failwith"specialization changed schemas";
     let wasm,_,_=match Girwasm.tick_module p.Elab.prog generated with Ok x->x|Error e->failwith e in
     let key=Partial.key kind reply in
-    let name=Digest.to_hex(Digest.string wasm)^".wasm"in
+    let digest=Digestif.SHA256.(to_hex(digest_string wasm))in let name=digest^".wasm"in
     write(Filename.concat part_dir name)wasm;
     (match Wasmrt.compile ~cache_dir:cache wasm with Ok _->()|Error e->failwith(key^": "^e));
     Printf.eprintf"headless export: %d/%d %s %s (%d bytes; %.2fs CPU)\n%!"(index+1)(List.length scenarios)
       kind(Option.value reply ~default:"")(String.length wasm)(Sys.time());
-    Gc.full_major();key,Filename.concat folder name)scenarios in
+    Gc.full_major();key,(Filename.concat folder name,digest))scenarios in
   (* the layout headless/bundle.ml reads, in the proved codec (Cdio) *)
   let bundle=Cdio.(node 0 [
     C.prog_to_cd (Share.program p.Elab.prog); C.db_to_cd p.Elab.init;
     C.schema_to_cd {C.msgs=p.Elab.msgs_in;exts=p.Elab.exts;contract=p.Elab.contracts;jsons=p.Elab.jsons};
     list str base.C.gc_rels; list str base.C.gc_outs; list str base.C.gc_states;
-    list (pair str str) parts; C.props_to_cd p.Elab.input_contracts;
+    list (pair str (pair str str)) parts; C.props_to_cd p.Elab.input_contracts;
     list (pair str (list int)) p.Elab.input_keys])in
-  write(target^".bundle")("OLHEADLESS3\n"^Cdio.to_string bundle);
+  write(target^".bundle")("OLHEADLESS4\n"^Cdio.to_string bundle);
   Printf.printf"exported %s: %d event modules\n%!"target(List.length parts)
 
