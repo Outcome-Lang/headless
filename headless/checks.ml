@@ -220,6 +220,15 @@ let ()=
            (fun()->Http.resolve:=real))
        (* end *)
        )(fun()->List.iter(fun p->Unix.kill p Sys.sigkill;ignore(Unix.waitpid[]p))[pid;forbidden]));
+    test"bundle parts stay beside their bundle"(fun()->
+      let bundles=Filename.concat directory"bundles"in
+      List.iter(fun d->Unix.mkdir d 0o700)[bundles;bundles^"/app.parts";bundles^"/app.parts/folder"];
+      write_file(bundles^"/app.parts/a.wasm")"part";write_file(Filename.concat directory"beside.wasm")"other";
+      Unix.symlink directory(bundles^"/away");Unix.symlink"../../beside.wasm"(bundles^"/app.parts/link.wasm");
+      assert(read_file(Machine.safe_part_path bundles"app.parts/a.wasm")="part");
+      List.iter(fun part->rejects(fun()->Machine.safe_part_path bundles part))
+        ["";".";"..";"/";"app.parts";"app.parts/";"app.parts/folder";"app.parts/missing.wasm";"../beside.wasm";"app.parts/../../beside.wasm";
+         "app.parts//a.wasm";"./app.parts/a.wasm";"away/beside.wasm";"app.parts/link.wasm";"/etc/passwd";"app.parts\\a.wasm";"app.parts/a.wasm\000"]);
     test"stream close is idempotent"(fun()->ignore(call"stream.close"["id",str"closed"]));
     test"owned temporary cleanup"(fun()->
       let r=call"temp.directory"["root",str"test"]in

@@ -17,17 +17,20 @@ let load path : Bundle.t=
 let create path =
   let bundle=load path in
   {bundle;directory=Filename.dirname path;active=None;state=C.add_facts bundle.initial [];rid=0;steps=0;memory_peak=0}
+(* The exporter names a part FOLDER/FILE beside the bundle. Each component is
+   looked at on the way, so that none leads elsewhere. *)
 let safe_part_path directory part =
-  let has_bad =
-    part = "" || part = "." || part = ".."
-    || String.contains part '\000'
-    || String.contains part '/'
-    || String.contains part '\\' in
-  Common.check (not has_bad) ("invalid bundle part path: " ^ part);
-  let full = Filename.concat directory part in
-  let st = try Unix.lstat full with Unix.Unix_error _ -> failwith ("missing bundle part: " ^ part) in
-  Common.check (st.Unix.st_kind = Unix.S_REG) ("bundle part must be a regular file: " ^ part);
-  full
+  let components=String.split_on_char '/' part in
+  Common.check (List.for_all(fun c->c<>"" && c<>"." && c<>".." && not(String.contains c '\000') && not(String.contains c '\\'))components)
+    ("invalid bundle part path: "^part);
+  let kind path=try (Unix.lstat path).Unix.st_kind with Unix.Unix_error _->failwith("missing bundle part: "^part) in
+  let rec walk parent=function
+    | [file]->let full=Filename.concat parent file in
+        Common.check(kind full=Unix.S_REG)("bundle part must be a regular file: "^part);full
+    | folder::rest->let full=Filename.concat parent folder in
+        Common.check(kind full=Unix.S_DIR)("bundle part folder must be a directory: "^part);walk full rest
+    | []->assert false in
+  walk directory components
 
 let executable t kind event =
   let key=if kind="host_result"then
