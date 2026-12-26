@@ -1,0 +1,6 @@
+# scripts and sources are read by POSIX tools on every OS
+*.sh text eol=lf
+*.ml text eol=lf
+*.c text eol=lf
+*.ol text eol=lf
+outcome-lang.pin text eol=lf

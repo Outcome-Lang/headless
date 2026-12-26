@@ -1,0 +1,7 @@
+# The outcome-lang commit this repository is built against, and where it is.
+# tools/outcome-lang.sh reads this file; nothing else names the commit.
+#
+# This is the commit this repository was split from: the host runs its extracted
+# evaluator and Wasm runtime, and the exporter is built on its compiler.
+repository=https://github.com/the-rooster/outcome-lang.git
+commit=cc5247a50934982a5171a55e0e1b8f9aacc7d33c

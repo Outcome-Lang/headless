@@ -1,0 +1,10 @@
+; ./outcome-lang is the pinned outcome-lang (outcome-lang.pin; tools/outcome-lang.sh
+; puts it there). Its libraries and its compiler are built from it. The parts of
+; it that this repository is now the home of, and what needs none of it, are left out.
+(vendored_dirs outcome-lang)
+
+(subdir outcome-lang (dirs runtime std))
+
+(subdir outcome-lang/runtime
+ (dirs artifact bin budget certificate certificate_tools cloudflare codec core crypto gen girhook lang ports proof_hints src wasmrt wasmsub web)
+ (data_only_dirs cloudflare web))
