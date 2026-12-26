@@ -6,5 +6,5 @@
 (subdir outcome-lang (dirs runtime std))
 
 (subdir outcome-lang/runtime
- (dirs artifact bin budget certificate certificate_tools cloudflare codec core crypto gen girhook lang ports proof_hints src wasmrt wasmsub web)
+ (dirs artifact bin budget certificate certificate_tools cloudflare codec core crypto gen girhook lang lia_solver ports proof_hints src wasmrt wasmsub web)
  (data_only_dirs cloudflare web))
