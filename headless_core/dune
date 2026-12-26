@@ -9,6 +9,6 @@
 (rule (targets oc_core.mli) (deps ../outcome-lang/runtime/core/oc_core.mli)
  (action (run %{exe:../headless_build/narrow.exe} %{deps} %{targets})))
 (library (name headless_core) (wrapped false) (modules oc_core wasmio structured_codec cdio)
- (libraries zarith ol_budget ol_proof_hints gir_hook olcrypto wasmrt)
+ (libraries zarith ol_budget ol_proof_hints ol_lia_solver gir_hook olcrypto wasmrt)
  (flags (:standard -w -a))
  (ocamlopt_flags (:standard -O3 -function-sections)))
