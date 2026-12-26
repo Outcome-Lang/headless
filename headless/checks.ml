@@ -299,7 +299,9 @@ let ()=
        assert(get"output"r=str"done\n"&&get"exit"r=num 3&&get"timeout"r=bool false);assert(gone(pid())));
      test"nor does a background job, a stream, or one that ran out of time"(fun()->
        let job=call"process.exec"["cwd",str"test:";"command",str background;"timeout",num 5;"background",bool true]in
-       Unix.sleepf 0.3;let r=call"process.collect"["id",get"job"job]in
+       let rec collect tries=let r=call"process.collect"["id",get"job"job]in
+         if get"status"r=str"done"||tries=0 then r else(Unix.sleepf 0.05;collect(tries-1))in
+       let r=collect 100 in
        assert(get"status"r=str"done"&&get"exit"r=num 0);assert(gone(pid()));
        ignore(call"process.start"["id",str"left";"cwd",str"test:";"argv",arr[str"/bin/sh";str"-c";str background];"timeout",num 5]);
        ignore(call"stream.finish"["id",str"left"]);assert(gone(pid()));
