@@ -4,7 +4,9 @@ open Common
 module D=Sqlite3.Data
 type stream={mutable child:Process.child option;mutable listener:Unix.file_descr option;
   mutable socket:Unix.file_descr option;mutable socket_path:string option;mode:string;buffer:Buffer.t;frames:string Queue.t;
-  mutable bytes:int;mutable ended:bool;mutable temporary_file:string option}
+  mutable bytes:int;mutable ended:bool;mutable temporary_file:string option;
+  mutable failed:string option; (* why the stream broke: a frame or header past its limit *)
+  mutable strict:bool (* a full queue is an error, not a pause: stream.finish drains to the end *)}
 type t={roots:(string*string)list;dbs:(string,Sqlite3.db)Hashtbl.t;
   streams:(string,stream)Hashtbl.t;locks:(string,Unix.file_descr)Hashtbl.t;
   buffers:(string,Buffer.t)Hashtbl.t;jobs:Process.t;mutable temporary:string list}
@@ -46,12 +48,22 @@ let close t=
   Hashtbl.iter(fun _ fd->Unix.close fd)t.locks;
   Hashtbl.clear t.streams;Hashtbl.clear t.dbs;Hashtbl.clear t.locks;
   List.iter(fun p->try remove_owned p with _->())t.temporary;t.temporary<-[]
-let enqueue s value=
-  check(Queue.length s.frames<128 && s.bytes+String.length value<=2097152) "stream queue limit";
-  s.bytes<-s.bytes+String.length value;Queue.add value s.frames
-let feed s bytes=
-  Buffer.add_string s.buffer bytes;check(Buffer.length s.buffer<=1048576) "stream frame limit";
+(* A stream keeps at most 128 frames and about 2 MiB waiting. Past that its
+   source is not read (a child's output stays in its pipe, a socket's in the
+   kernel) until stream.next takes a frame: nothing is dropped, and no other
+   operation is disturbed. A frame or header past its own limit breaks the
+   stream ([failed]), and the operation that next reads it says why. Neither
+   raises here: this runs inside whichever operation happens to be pumping. *)
+let room s=Queue.length s.frames<128 && s.bytes<2097152
+let enqueue s value=s.bytes<-s.bytes+String.length value;Queue.add value s.frames
+let break_stream s why=
+  if s.failed=None then s.failed<-Some why;
+  Buffer.clear s.buffer;s.ended<-true;
+  Option.iter(fun c->c.Process.paused<-false;Process.stop c)s.child
+let parse_frames s=
   let rec parse()=
+    if s.failed<>None then () else
+    if not(room s) then (if s.strict then break_stream s "stream queue limit") else
     let data=Buffer.contents s.buffer in
     let frame=if s.mode="lsp" then
       let re=Str.regexp_string "\r\n\r\n" in
@@ -69,11 +81,20 @@ let feed s bytes=
           if String.length data<off+4+size then None else Some(off+4,size,off+4+size)
       | exception Not_found->check(String.length data<=4096) "header limit";None
     else match String.index_opt data '\n' with None->None|Some off->Some(0,off,off+1) in
-    match frame with None->()|Some(off,size,used)->
+    match frame with
+    | None->check(String.length data<=1048576+4096) "stream frame limit"
+    | Some(off,size,used)->
+      check(size<=1048576) "stream frame limit";
       let raw=String.sub data off size in
       Buffer.clear s.buffer;Buffer.add_substring s.buffer data used(String.length data-used);
       if String.trim raw<>"" then enqueue s raw;parse()
-  in parse()
+  in
+  (try parse() with
+   | Invalid_argument why|Failure why->break_stream s why
+   | _->break_stream s "invalid stream frame");
+  (* what is left waits in the buffer; its source is read again once there is room *)
+  Option.iter(fun c->c.Process.paused<-s.failed=None && not(room s))s.child
+let feed s bytes=if s.failed=None then (Buffer.add_string s.buffer bytes;parse_frames s)
 let pump t=
   Process.pump(children t)0.01;
   Hashtbl.iter(fun _ s->
@@ -81,9 +102,11 @@ let pump t=
       (try let client,_=Unix.accept ~cloexec:true fd in Unix.set_nonblock client;s.socket<-Some client
        with Unix.Unix_error((Unix.EAGAIN|Unix.EWOULDBLOCK),_,_)->())|_->());
     match s.socket with None->()|Some fd->
-      let readable,_,_=Unix.select[fd][][]0. in
+      let readable,_,_=if room s && s.failed=None then Unix.select[fd][][]0. else [],[],[] in
       if readable<>[] then (
-        let bytes=Bytes.create 4096 in let size=Unix.read fd bytes 0 4096 in
+        let bytes=Bytes.create 4096 in
+        (* a peer that broke off has ended its stream, nobody else's *)
+        let size=try Unix.read fd bytes 0 4096 with Unix.Unix_error _->0 in
         if size=0 then (Unix.close fd;s.socket<-None;s.ended<-true)
         else feed s(Bytes.sub_string bytes 0 size)))t.streams
 let write_stream t s data=
@@ -99,7 +122,7 @@ let write_stream t s data=
       in write 0
   | _->invalid_arg "stream not connected"
 let fresh_stream mode={child=None;listener=None;socket=None;socket_path=None;mode;buffer=Buffer.create 4096;
-  frames=Queue.create();bytes=0;ended=false;temporary_file=None}
+  frames=Queue.create();bytes=0;ended=false;temporary_file=None;failed=None;strict=false}
 let next_stream t ids timeout =
   let deadline=Unix.gettimeofday()+.float timeout in
   List.iter(fun id->Option.iter(fun c->c.Process.deadline<-deadline)(stream t id).child)ids;
@@ -107,8 +130,10 @@ let next_stream t ids timeout =
     match List.find_opt(fun id->not(Queue.is_empty(stream t id).frames))ids with
     | Some id->
         let st=stream t id in let raw=Queue.take st.frames in st.bytes<-st.bytes-String.length raw;
+        parse_frames st;
         obj["source",str id;"value",(if st.mode="text" then str raw else Json_fields.parse raw)]
     | None->
+        List.iter(fun id->Option.iter(fun why->invalid_arg(why^": "^id))(stream t id).failed)ids;
         let dead=List.find_opt(fun id->let s=stream t id in s.ended ||
           match s.child with Some c->c.eof || c.timed_out|None->false)ids in
         check(dead=None)("stream ended before a frame: "^Option.value dead ~default:"");
@@ -394,7 +419,9 @@ let perform t operation arg =
   | "stream.finish"->
       let id=s arg "id"in let st=stream t id in
       let c=match st.child with Some c->c|None->invalid_arg"not a process stream"in
+      st.strict<-true;parse_frames st;
       Process.close_input c;Process.wait t.jobs c;
+      Option.iter(fun why->stop st;Hashtbl.remove t.streams id;invalid_arg why)st.failed;
       check(not c.timed_out&&c.exit=Some 0)"stream process failed";
       let remaining=Queue.fold(fun xs value->str value::xs)[]st.frames in
       stop st;Hashtbl.remove t.streams id;

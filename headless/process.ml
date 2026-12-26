@@ -3,7 +3,8 @@ open Common
 type child = {pid:int;input:Unix.file_descr;output:Unix.file_descr;
               mutable closed_in:bool;mutable eof:bool;mutable exit:int option;
               mutable timed_out:bool;mutable deadline:float;capture:Buffer.t;
-              mutable truncated:bool; mutable consume:(string -> unit)}
+              mutable truncated:bool; mutable consume:(string -> unit);
+              mutable paused:bool (* its reader has no room: its output is not read for now *)}
 type t = {jobs:(int,child) Hashtbl.t; mutable serial:int}
 let create () = {jobs=Hashtbl.create 4;serial=0}
 let exit_code = function Unix.WEXITED n -> n | Unix.WSIGNALED n | Unix.WSTOPPED n -> 128+n
@@ -57,13 +58,16 @@ let spawn ?stderr_path ?(names=[]) ~cwd ~timeout argv =
   | pid ->
       Unix.close ri;Unix.close wo;Unix.set_nonblock ro;Unix.set_nonblock wi;
       {pid;input=wi;output=ro;closed_in=false;eof=false;exit=None;timed_out=false;
-       deadline=Unix.gettimeofday()+.timeout;capture=Buffer.create 1024;truncated=false;consume=(fun _->())}
+       deadline=Unix.gettimeofday()+.timeout;capture=Buffer.create 1024;truncated=false;consume=(fun _->());paused=false}
 let pump children delay =
   let children=List.fold_left(fun seen c->if List.exists(fun x->x==c) seen then seen else c::seen) [] children in
   let now=Unix.gettimeofday() in
   List.iter(fun c->reap c;if (not c.eof || c.exit=None) && now>=c.deadline then (c.timed_out<-true;stop c)) children;
   let live=List.filter(fun c->not c.eof) children in
   let timeout=List.fold_left(fun wait c->min wait (max 0. (c.deadline-.Unix.gettimeofday()))) delay live in
+  (* a paused child's output stays in its pipe, and the child waits once that
+     is full; its deadline still ends it *)
+  let live=List.filter(fun c->not c.paused) live in
   let ready,_,_=Unix.select (List.map(fun c->c.output) live) [] [] timeout in
   List.iter(fun c->if List.mem c.output ready then (
     let b=Bytes.create 4096 in

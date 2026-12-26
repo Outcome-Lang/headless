@@ -175,7 +175,36 @@ let ()=
       assert(Queue.take st.frames="{\"n\":1}"&&Buffer.length st.buffer=0));
     test"ambiguous LSP content length rejected"(fun()->
       let st=Ports.fresh_stream"lsp"in
-      rejects(fun()->Ports.feed st"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"));
+      rejects(fun()->Ports.feed st"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        if Queue.is_empty st.frames&&st.ended then failwith"broken"));
+    test"a busy stream loses no line and disturbs no other operation"(fun()->
+      (* 1000 lines while nothing reads them: more than the 128 that are kept *)
+      ignore(call"process.start"["id",str"busy";"cwd",str"test:";"framing",str"text";
+        "argv",arr[str"/bin/sh";str"-c";str"i=0; while [ $i -lt 1000 ]; do echo line$i; i=$((i+1)); done"];"timeout",num 20]);
+      protect(fun()->
+        Unix.sleepf 0.3;
+        let r=call"process.exec"["cwd",str"test:";"command",str"sleep 0.3; printf ok";"timeout",num 5]in
+        assert(get"output"r=str"ok");
+        for i=0 to 999 do
+          let r=call"stream.next"["ids",arr[str"busy"];"timeout",num 10]in
+          assert(get"value"r=str(Printf.sprintf"line%d"i))
+        done)(fun()->ignore(call"stream.close"["id",str"busy"])));
+    test"a frame past its limit breaks its own stream only"(fun()->
+      ignore(call"process.start"["id",str"wide";"cwd",str"test:";"framing",str"text";
+        "argv",arr[str"/bin/sh";str"-c";str"head -c 2000000 /dev/zero | tr '\\000' x; sleep 5"];"timeout",num 20]);
+      ignore(call"process.start"["id",str"other";"cwd",str"test:";"framing",str"text";
+        "argv",arr[str"/bin/sh";str"-c";str"sleep 0.7; echo hello"];"timeout",num 20]);
+      protect(fun()->
+        assert(get"value"(call"stream.next"["ids",arr[str"other"];"timeout",num 5])=str"hello");
+        rejects(fun()->call"stream.next"["ids",arr[str"wide"];"timeout",num 5]))
+        (fun()->List.iter(fun id->ignore(call"stream.close"["id",str id]))["wide";"other"]));
+    test"a full stream is still finished, or refused, as a whole"(fun()->
+      let finish lines=
+        ignore(call"process.start"["id",str"end";"cwd",str"test:";"framing",str"text";
+          "argv",arr[str"/bin/sh";str"-c";str(Printf.sprintf"cat >/dev/null; i=0; while [ $i -lt %d ]; do echo $i; i=$((i+1)); done"lines)];"timeout",num 20]);
+        protect(fun()->call"stream.finish"["id",str"end"])(fun()->ignore(call"stream.close"["id",str"end"]))in
+      assert(List.length(list(get"remaining"(finish 100)))=100);
+      rejects(fun()->finish 1000));
     (let log=Filename.concat directory"request"in
      let pid,port=web_server log and forbidden,other=web_server(Filename.concat directory"forbidden")in
      let asked()=List.length(List.filter(String.starts_with ~prefix:"request.")(Array.to_list(Sys.readdir directory)))in
