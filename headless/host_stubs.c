@@ -1,9 +1,15 @@
 /* What the OCaml libraries do not offer the host. */
+#define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sqlite3.h>
 #include <caml/mlvalues.h>
 #include <caml/fail.h>
@@ -69,4 +75,34 @@ value ol_child_ended(value pid)
   do result = waitid(P_PID, (id_t)Long_val(pid), &info, WEXITED | WNOHANG | WNOWAIT);
   while (result == -1 && errno == EINTR);
   return Val_bool(result == -1 || info.si_pid != 0);
+}
+
+/* Takes the whole file's lock for this open file, or says it is taken. A lock
+   of the process (lockf) would be lost as soon as any other descriptor of the
+   file is closed, which reading the file does. Processes that use lockf see
+   this one. */
+value ol_lock(value fd)
+{
+  int result;
+#ifdef F_OFD_SETLK
+  struct flock whole;
+  memset(&whole, 0, sizeof whole);
+  whole.l_type = F_WRLCK;
+  whole.l_whence = SEEK_SET;
+  result = fcntl(Int_val(fd), F_OFD_SETLK, &whole);
+#else
+  result = flock(Int_val(fd), LOCK_EX | LOCK_NB);
+#endif
+  return Val_bool(result == 0);
+}
+
+/* The memory and environment of this process are not for the commands it runs
+   to read (/proc/PID/environ), although they run as the same user. */
+value ol_hide_process(value unit)
+{
+  (void)unit;
+#ifdef __linux__
+  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+  return Val_unit;
 }

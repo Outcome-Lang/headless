@@ -26,8 +26,23 @@ let reap c = if c.exit=None && c.eof && ended c.pid then finish c
 let stop c =
   finish c;close_input c;
   if not c.eof then (c.eof<-true;try Unix.close c.output with _->())
-let spawn ?stderr_path ~cwd ~timeout argv =
+(* What a child gets of the host's environment. The rest may hold the host's
+   secrets: OL_HOST_ENV_ALLOW names what a program's commands may see too, and
+   OL_HOST_ENV_INHERIT=1 hands them everything, as before. *)
+let common_names=["PATH";"HOME";"USER";"LOGNAME";"SHELL";"LANG";"LANGUAGE";"TERM";"TMPDIR";"TZ";
+  "SSL_CERT_FILE";"SSL_CERT_DIR";"CURL_CA_BUNDLE"]
+let allowed_names()=List.filter((<>)"")(List.map String.trim(String.split_on_char ','(env "OL_HOST_ENV_ALLOW" "")))
+external hide_process:unit->unit="ol_hide_process"
+let inherit_all()=env "OL_HOST_ENV_INHERIT" ""="1"
+let environment more=
+  if inherit_all() then Unix.environment() else(
+    let names=common_names@allowed_names()@more in
+    Array.of_list(List.filter(fun entry->
+      let name=List.hd(String.split_on_char '=' entry) in
+      List.mem name names || String.starts_with ~prefix:"LC_" name)(Array.to_list(Unix.environment()))))
+let spawn ?stderr_path ?(names=[]) ~cwd ~timeout argv =
   check (Array.length argv>0) "empty command";
+  let environment=environment names in
   let ri,wi=Unix.pipe ~cloexec:true () and ro,wo=Unix.pipe ~cloexec:true () in
   match Unix.fork () with
   | 0 ->
@@ -37,7 +52,7 @@ let spawn ?stderr_path ~cwd ~timeout argv =
          let null=match stderr_path with None->Unix.openfile "/dev/null" [Unix.O_WRONLY] 0
            | Some path->Unix.openfile path [Unix.O_WRONLY;Unix.O_CREAT;Unix.O_TRUNC] 0o600 in Unix.dup2 null Unix.stderr;
          List.iter(fun fd->try Unix.close fd with _->()) [ri;wi;ro;wo;null];
-         Unix.execvp argv.(0) argv
+         Unix.execvpe argv.(0) argv environment
        with _->Unix._exit 127)
   | pid ->
       Unix.close ri;Unix.close wo;Unix.set_nonblock ro;Unix.set_nonblock wi;

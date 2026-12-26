@@ -133,6 +133,42 @@ let ()=
       assert(child()=Unix.WEXITED 1);
       ignore(call"lock.release"["path",str"test:active.lock"]);
       assert(Sys.file_exists locked&&child()=Unix.WEXITED 0));
+    test"a lock outlives reading the locked file"(fun()->
+      let locked=Filename.concat directory"read.lock"in
+      ignore(call"lock.acquire"["path",str"test:read.lock"]);
+      ignore(call"file.digest"["path",str"test:read.lock"]);ignore(call"file.read"["path",str"test:read.lock"]);
+      let taken=match Unix.fork()with
+        |0->let fd=Unix.openfile locked[Unix.O_WRONLY]0 in
+          (try Unix.lockf fd Unix.F_TLOCK 0;Unix._exit 0 with _->Unix._exit 1)
+        |pid->snd(Unix.waitpid[]pid)=Unix.WEXITED 0 in
+      assert(not taken);
+      let other=Ports.create["test",directory]in
+      rejects(fun()->Ports.perform other"lock.acquire"(obj["path",str"test:read.lock"]));
+      ignore(call"lock.release"["path",str"test:read.lock"]);
+      ignore(Ports.perform other"lock.acquire"(obj["path",str"test:read.lock"]));Ports.close other);
+    test"a command sees only the environment it was given"(fun()->
+      let secret="only-the-host-knows"in
+      Unix.putenv"OL_CHECK_SECRET"secret;Unix.putenv"OL_CHECK_NAMED""named";
+      let run command=text(get"output"(call"process.exec"["cwd",str"test:";"command",str command;"timeout",num 5]))in
+      protect(fun()->
+        assert(run"echo \"[$OL_CHECK_SECRET][$OL_CHECK_NAMED]\""="[][]\n");
+        assert(run"test -n \"$PATH\" && echo path"="path\n");
+        assert(call"environment"["names",arr[str"OL_CHECK_SECRET"]]=obj["OL_CHECK_SECRET",str""]);
+        Unix.putenv"OL_HOST_ENV_ALLOW""OTHER, OL_CHECK_NAMED";
+        assert(run"echo \"[$OL_CHECK_SECRET][$OL_CHECK_NAMED]\""="[][named]\n");
+        assert(call"environment"["names",arr[str"OL_CHECK_NAMED"]]=obj["OL_CHECK_NAMED",str"named"]);
+        Unix.putenv"OL_HOST_ENV_INHERIT""1";
+        assert(run"echo \"[$OL_CHECK_SECRET]\""="["^secret^"]\n"))
+        (fun()->List.iter(fun name->Unix.putenv name"")["OL_CHECK_SECRET";"OL_CHECK_NAMED";"OL_HOST_ENV_ALLOW";"OL_HOST_ENV_INHERIT"]));
+    (* new code only *)
+    if Unix.geteuid()<>0 && Sys.file_exists"/proc/self/environ" then
+      test"nor can it read the host's own"(fun()->
+        let read()=call"process.exec"["cwd",str"test:";"command",str(Printf.sprintf"cat /proc/%d/environ >/dev/null"(Unix.getpid()));"timeout",num 5]in
+        assert(get"exit"(read())=num 0);
+        match Unix.fork()with
+        | 0->(try Process.hide_process();Unix._exit(if get"exit"(read())=num 0 then 1 else 0)with _->Unix._exit 2)
+        | pid->assert(snd(Unix.waitpid[]pid)=Unix.WEXITED 0));
+    (* end *)
     test"fragmented LSP frame"(fun()->
       let st=Ports.fresh_stream"lsp"in
       List.iter(Ports.feed st)["Content-Len";"gth: 7\r\n\r";"\n{\"n\":";"1}"];

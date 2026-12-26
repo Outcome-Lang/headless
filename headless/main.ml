@@ -9,6 +9,7 @@ let event id ok value =
   fact "host_result_raw"[vstr id;vbool ok;vstr raw]::
   List.map(fun(path,kind,text)->fact "host_field_raw"[vstr id;vstr path;vstr kind;vstr text])(Json_fields.fields value)
 let main ()=
+  if not(Process.inherit_all())then Process.hide_process();
   Sys.catch_break true;Gc.set{(Gc.get())with minor_heap_size=32768;space_overhead=40};
   let argv=Array.to_list Sys.argv|>List.tl in
   match argv with

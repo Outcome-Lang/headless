@@ -98,6 +98,8 @@ let public_address address=
       && not(first=0x2001 && (second=0 (* Teredo *) || second=0xdb8)) && not(first=0x3fff && second<0x1000)
   | _->false
 
+(* curl's own settings, for when the guard is off and a proxy may be used *)
+let proxy_names=["http_proxy";"https_proxy";"all_proxy";"no_proxy";"HTTPS_PROXY";"ALL_PROXY";"NO_PROXY"]
 let resolve=ref(fun host->
   List.filter_map(fun info->match info.Unix.ai_addr with
     | Unix.ADDR_INET(a,_)->Some(Unix.string_of_inet_addr a)|_->None)
@@ -135,7 +137,7 @@ let request jobs ~url ?body ?(headers=[]) ?(redirects=false) ~limit ~timeout con
     let left=until-.Unix.gettimeofday() in check(left>0.)"HTTP timeout";
     let named=guard u in
     let answer=if redirects then Some(temporary ".location") else None in
-    let c=Process.spawn ?stderr_path:answer ~cwd:"/tmp" ~timeout:left [|"curl";"-q";"--config";"-"|] in
+    let c=Process.spawn ?stderr_path:answer ~names:proxy_names ~cwd:"/tmp" ~timeout:left [|"curl";"-q";"--config";"-"|] in
     let wire=ref 0 and tail=ref "" in
     (* the body of a redirect is not the caller's: hold a body back until its
        status is known, or until it is too long for a redirect's *)

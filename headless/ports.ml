@@ -126,6 +126,7 @@ let json_value=function D.NULL-> `Null|D.INT n->num(Int64.to_int n)|D.TEXT s|D.B
 external sqlite_guard:unit->unit="ol_sqlite_guard"
 external sqlite_host:bool->unit="ol_sqlite_host"
 let ()=sqlite_guard()
+external lock:Unix.file_descr->bool="ol_lock"
 let host_sql f=sqlite_host true;protect f(fun()->sqlite_host false)
 let open_db path=
   let connection=Sqlite3.db_open path in
@@ -263,15 +264,8 @@ let perform t operation arg =
       let id=s arg "id"in let value=match Hashtbl.find_opt t.buffers id with None->""|Some b->Buffer.contents b in
       Hashtbl.remove t.buffers id;obj["text",str value]
   | "environment"->
-      let allowed =
-        match Sys.getenv_opt "OL_HOST_ENV_ALLOW" with
-        | Some s when s <> "" -> Some (String.split_on_char ',' s)
-        | _ -> None
-      in
-      obj(List.map(fun name->
-        let key=text name in
-        let permitted = match allowed with Some xs -> List.mem key xs | None -> false in
-        key, str (if permitted then env key "" else ""))
+      let allowed=Process.allowed_names()in
+      obj(List.map(fun name->let key=text name in key,str(if List.mem key allowed then env key "" else ""))
         (list(get "names" arg)))
   | "hash.sha256"->obj["sha256",str(sha(s arg "text"))]
   | "json.decode"->Json_fields.parse(s arg "text")
@@ -340,7 +334,7 @@ let perform t operation arg =
       st.temporary_file<-Some temporary;
       (try
         write_file temporary body;
-        let child=Process.spawn ~cwd:"/tmp" ~timeout:(float timeout)[|"curl";"-q";"--config";"-"|]in
+        let child=Process.spawn ~names:Http.proxy_names ~cwd:"/tmp" ~timeout:(float timeout)[|"curl";"-q";"--config";"-"|]in
         st.child<-Some child;child.consume<-feed st;
         let headers=List.map(function `List[k;v]->let k=text k and v=text v in Http.check_header (k, v); "header = "^Http.quoted(k^": "^v)|_->invalid_arg"HTTP header pair")
           (optional "headers" [] list arg)in
@@ -354,7 +348,7 @@ let perform t operation arg =
       let p=path t(s arg "path")in mkdir(Filename.dirname p);check(Hashtbl.length t.locks<16) "lock count";
       check(not(Hashtbl.mem t.locks p))"lock already held";
       let fd=Unix.openfile p[Unix.O_WRONLY;Unix.O_CREAT;Unix.O_CLOEXEC]0o600 in
-      (try Unix.lockf fd Unix.F_TLOCK 0;Hashtbl.add t.locks p fd;obj[]
+      (try check(lock fd)"lock is held by another process";Hashtbl.add t.locks p fd;obj[]
        with ex->Unix.close fd;raise ex)
   | "lock.release"->let p=path t(s arg "path")in let fd=Hashtbl.find t.locks p in
       Unix.close fd;Hashtbl.remove t.locks p;obj[]
