@@ -4,6 +4,44 @@ let count=ref 0 and failed=ref 0
 let test name f=incr count;try f()with e->incr failed;Printf.printf"FAIL %s: %s\n%!"name(Printexc.to_string e)
 exception Accepted
 let rejects f=match f()with _->raise Accepted|exception Invalid_argument _|exception Failure _|exception Sqlite3.Error _->()
+(* A small web server of our own on 127.0.0.1. It keeps every request it gets
+   (as FILE.N) and answers by path. *)
+let web_server log=
+  let listener=Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.bind listener(Unix.ADDR_INET(Unix.inet_addr_loopback,0));Unix.listen listener 16;
+  let port=match Unix.getsockname listener with Unix.ADDR_INET(_,p)->p|_->assert false in
+  let answer path=
+    let redirect status location="HTTP/1.1 "^status^" Moved\r\nLocation: "^location^"\r\n","moved" in
+    match String.split_on_char '=' path with
+    | ["/to";status;location]->redirect status location
+    | ["/loop"]->redirect "302" "/loop"
+    | ["/streamed"]->"HTTP/1.1 200 OK\r\n","body of /streamed\n"
+    | _->"HTTP/1.1 200 OK\r\n","body of "^path in
+  let serve number client=
+    let bytes=Bytes.create 65536 and got=Buffer.create 1024 in
+    let rec read()=
+      let text=Buffer.contents got in
+      let complete=match Str.search_forward(Str.regexp_string "\r\n\r\n")text 0 with
+        | exception Not_found->false
+        | off->
+            let size=match Str.search_forward(Str.regexp_case_fold "content-length: *\\([0-9]+\\)")text 0 with
+              | exception Not_found->0|_->int_of_string(Str.matched_group 1 text) in
+            String.length text>=off+4+size in
+      if not complete then(let n=Unix.read client bytes 0 65536 in if n>0 then(Buffer.add_subbytes got bytes 0 n;read())) in
+    read();
+    let text=Buffer.contents got in write_file(log^"."^string_of_int number)text;
+    let path=match String.split_on_char ' ' text with _::p::_->p|_->"" in
+    let head,body=answer path in
+    let reply=Printf.sprintf"%sContent-Length: %d\r\nConnection: close\r\n\r\n%s"head(String.length body)body in
+    ignore(Unix.write_substring client reply 0(String.length reply)) in
+  match Unix.fork()with
+  | 0->
+      let number=ref 0 in
+      while true do
+        let client,_=Unix.accept listener in incr number;
+        (try serve !number client with _->());Unix.close client
+      done;Unix._exit 0
+  | pid->Unix.close listener;pid,port
 let ()=
   let directory=Filename.temp_file"ol-headless-check-" ""in Unix.unlink directory;Unix.mkdir directory 0o700;
   let ports=Ports.create["test",directory]in
@@ -102,6 +140,86 @@ let ()=
     test"ambiguous LSP content length rejected"(fun()->
       let st=Ports.fresh_stream"lsp"in
       rejects(fun()->Ports.feed st"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"));
+    (let log=Filename.concat directory"request"in
+     let pid,port=web_server log and forbidden,other=web_server(Filename.concat directory"forbidden")in
+     let asked()=List.length(List.filter(String.starts_with ~prefix:"request.")(Array.to_list(Sys.readdir directory)))in
+     let last()=read_file(log^"."^string_of_int(asked()))in
+     let at port path=Printf.sprintf"http://127.0.0.1:%d%s"port path in
+     let request ?(more=[])url=call"http.request"(["url",str url;"timeout",num 5]@more)in
+     let started id url=
+       protect(fun()->ignore(call"http.start"["id",str id;"url",str url;"body",str"x";"timeout",num 5]);
+         call"stream.next"["ids",arr[str id];"timeout",num 5])(fun()->ignore(call"stream.close"["id",str id]))in
+     let contains part text=match Str.search_forward(Str.regexp_string part)text 0 with _->true|exception Not_found->false in
+     protect(fun()->
+       test"HTTP refuses this machine, however it is written"(fun()->
+         let p=string_of_int port in
+         List.iter(fun url->
+           rejects(fun()->request url);rejects(fun()->started"s"url);
+           if asked()<>0 then failwith("reached by "^url))[
+           at port"/";"http://localhost:"^p^"/";"http://LOCALHOST.:"^p^"/";"http://a.localhost:"^p^"/";
+           "http://2130706433:"^p^"/";"http://0x7f000001:"^p^"/";"http://0x7f.1:"^p^"/";"http://127.1:"^p^"/";"http://0177.0.0.1:"^p^"/";
+           "http://127.0.0.1.:"^p^"/";"http://127%2e0%2e0%2e1:"^p^"/";
+           "http://[::1]:"^p^"/";"http://[::ffff:127.0.0.1]:"^p^"/";"http://[::ffff:7f00:1]:"^p^"/";"http://[::127.0.0.1]:"^p^"/";
+           "http://127.0.0.1:"^p^"?:80/";"http://127.0.0.1:"^p^"#:80/";"http://127.0.0.1:"^p^"\\:80/";
+           "http://example.com@127.0.0.1:"^p^"/";"http://127.0.0.1:"^p^"\\@example.com/";
+           "http://no-such-host.invalid:"^p^"/"]);
+       test"curl reads no configuration of the user's"(fun()->
+         let home=env"HOME"""in
+         write_file(Filename.concat directory".curlrc")("url = \""^at port"/from-curlrc"^"\"\n");
+         Unix.putenv"HOME"directory;
+         protect(fun()->Unix.putenv"OL_HEADLESS_ALLOW_PRIVATE_NET""1";
+           let before=asked()in
+           assert(get"body"(request(at port"/plain"))=str"body of /plain");assert(asked()=before+1))
+           (fun()->Unix.putenv"HOME"home;Unix.putenv"OL_HEADLESS_ALLOW_PRIVATE_NET"""));
+       (* new code only *)
+       test"HTTP reaches an endpoint the operator listed, and only that"(fun()->
+         Unix.putenv"OL_HEADLESS_ALLOW_INTERNAL"(Printf.sprintf"127.0.0.1:%d, pinned.test:%d"port port);
+         assert(get"body"(request(at port"/listed?q=1"))=str"body of /listed?q=1");
+         assert(get"value"(started"s"(at port"/streamed"))=str"body of /streamed");
+         assert(contains"POST /streamed "(last()));
+         rejects(fun()->request(at other"/")));
+       test"HTTP connects to the address that was checked"(fun()->
+         let real= !Http.resolve and lookups=ref 0 in
+         Http.resolve:=(fun host->assert(host="pinned.test");incr lookups;["127.0.0.1"]);
+         protect(fun()->
+           assert(get"body"(request(Printf.sprintf"http://Pinned.Test.:%d/x"port))=str"body of /x");
+           assert(!lookups=1&&contains(Printf.sprintf"Host: pinned.test:%d\r\n"port)(last())))
+           (fun()->Http.resolve:=real));
+       test"HTTP follows redirects one checked hop at a time"(fun()->
+         let real= !Http.resolve in Http.resolve:=(fun _->["127.0.0.1"]);
+         let headers=["Authorization","secret-token";"X-Api-Key","secret-key";"Accept","text/x"]in
+         let follow ?body path=request(at port path)~more:(["redirects",bool true;
+           "headers",arr(List.map(fun(k,v)->arr[str k;str v])headers)]@match body with None->[]|Some b->["body",str b])in
+         protect(fun()->
+           assert(get"body"(follow"/to=302=/second")=str"body of /second");
+           assert(contains"secret-token"(last())&&contains"secret-key"(last()));
+           assert(get"body"(follow(Printf.sprintf"/to=307=http://pinned.test:%d/other"port)~body:"payload")=str"body of /other");
+           assert(contains"POST /other"(last())&&contains"payload"(last())&&contains"text/x"(last())&&not(contains"secret-"(last())));
+           assert(get"body"(follow"/to=303=/see"~body:"payload")=str"body of /see");
+           assert(contains"GET /see"(last())&&not(contains"payload"(last())));
+           let before=asked()in rejects(fun()->follow"/loop");assert(asked()=before+6);
+           List.iter(fun target->rejects(fun()->follow("/to=302="^target)))
+             [at other"/hidden";"file:///etc/passwd";"http://[::1]:"^string_of_int other^"/";"http://localhost:"^string_of_int other^"/"];
+           assert(not(Sys.file_exists(Filename.concat directory"forbidden.1")));
+           rejects(fun()->request(at port"/to=302=/second")))
+           (fun()->Http.resolve:=real;Unix.putenv"OL_HEADLESS_ALLOW_INTERNAL"""));
+       test"which addresses are public"(fun()->
+         let real= !Http.resolve in
+         protect(fun()->
+           let through address=Http.resolve:=(fun _->["93.184.216.34";address]);
+             match Http.guard(Http.parse"https://name.test/")with
+             | lines->List.mem("resolve = \"name.test:443:93.184.216.34,"^(if String.contains address ':'then"["^address^"]"else address)^"\"")lines
+             | exception Invalid_argument _->false in
+           List.iter(fun a->if not(through a)then failwith a)["1.1.1.1";"172.32.0.1";"100.128.0.1";"192.0.1.1";"2606:4700::1111";"64:ff9b::101:101"];
+           List.iter(fun a->if through a then failwith a)["0.0.0.0";"10.1.2.3";"100.64.0.1";"127.0.0.2";"169.254.169.254";"172.16.0.1";
+             "192.168.1.1";"192.0.0.8";"192.0.2.1";"198.18.0.1";"198.51.100.1";"203.0.113.1";"168.63.129.16";"224.0.0.1";"255.255.255.255";
+             "::";"::1";"::ffff:127.0.0.1";"::7f00:1";"fc00::1";"fd00::1";"fe80::1";"fec0::1";"ff02::1";
+             "64:ff9b::7f00:1";"64:ff9b::a9fe:a9fe";"64:ff9b:1::1";"2002:7f00:1::";"2001::1";"2001:db8::1"];
+           Http.resolve:=(fun _->[]);rejects(fun()->Http.guard(Http.parse"https://name.test/"));
+           Http.resolve:=(fun _->raise Not_found);rejects(fun()->Http.guard(Http.parse"https://name.test/")))
+           (fun()->Http.resolve:=real))
+       (* end *)
+       )(fun()->List.iter(fun p->Unix.kill p Sys.sigkill;ignore(Unix.waitpid[]p))[pid;forbidden]));
     test"stream close is idempotent"(fun()->ignore(call"stream.close"["id",str"closed"]));
     test"owned temporary cleanup"(fun()->
       let r=call"temp.directory"["root",str"test"]in

@@ -331,7 +331,7 @@ let perform t operation arg =
         with Exit->0 in
       obj["status",num status;"body",str(utf8_lossy(Buffer.contents buffer));"truncated",bool !truncated]
   | "http.start"->
-      let id=s arg "id"and url=s arg "url"in Http.endpoint url;
+      let id=s arg "id"and named=Http.guard(Http.parse(s arg "url"))in
       check(not(Hashtbl.mem t.streams id)&&Hashtbl.length t.streams<8)"stream handle limit";
       let timeout=bounded 300 arg "timeout" 120 in
       let st=fresh_stream "text"in
@@ -340,13 +340,13 @@ let perform t operation arg =
       st.temporary_file<-Some temporary;
       (try
         write_file temporary body;
-        let child=Process.spawn ~cwd:"/tmp" ~timeout:(float timeout)[|"curl";"--config";"-"|]in
+        let child=Process.spawn ~cwd:"/tmp" ~timeout:(float timeout)[|"curl";"-q";"--config";"-"|]in
         st.child<-Some child;child.consume<-feed st;
         let headers=List.map(function `List[k;v]->let k=text k and v=text v in Http.check_header (k, v); "header = "^Http.quoted(k^": "^v)|_->invalid_arg"HTTP header pair")
           (optional "headers" [] list arg)in
         let config=["silent";"show-error";"no-buffer";"globoff";"fail-with-body";"proto = \"=http,https\"";
-          "connect-timeout = 10";"max-time = "^string_of_int timeout;"url = "^Http.quoted url;
-          "request = \"POST\"";"data-binary = "^Http.quoted("@"^temporary)]@headers in
+          "connect-timeout = 10";"max-time = "^string_of_int timeout;
+          "request = \"POST\"";"data-binary = "^Http.quoted("@"^temporary)]@named@headers in
         Process.write t.jobs child(String.concat "\n"config^"\n");Process.close_input child;
         Hashtbl.add t.streams id st;obj[]
        with e->stop st;raise e)
