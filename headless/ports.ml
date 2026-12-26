@@ -388,13 +388,14 @@ let perform t operation arg =
       let id=s arg "id"and p=path t(s arg "path")in
       check(not(Hashtbl.mem t.streams id)&&Hashtbl.length t.streams<8) "stream handle limit";
       let fd=Unix.socket ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0 in
-      (try Unix.bind fd(Unix.ADDR_UNIX p);
+      let bound=ref false in
+      (try Unix.bind fd(Unix.ADDR_UNIX p);bound:=true;
         (if not Sys.win32 then try Unix.chmod p 0o600 with Unix.Unix_error _ -> ());
         Unix.listen fd 1;Unix.set_nonblock fd;
         let st=fresh_stream(optional "framing" "jsonl" text arg)in
         st.listener<-Some fd;st.socket_path<-Some p;Hashtbl.add t.streams id st;
         obj["path",str p]
-       with e->Unix.close fd;(try Unix.unlink p with _->());raise e)
+       with e->Unix.close fd;if !bound then(try Unix.unlink p with _->());raise e)
   | "stream.write"->write_stream t(stream t(s arg "id"))(s arg "text");obj[]
   | "stream.finish"->
       let id=s arg "id"in let st=stream t id in

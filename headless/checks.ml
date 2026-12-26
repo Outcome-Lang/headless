@@ -220,6 +220,35 @@ let ()=
            (fun()->Http.resolve:=real))
        (* end *)
        )(fun()->List.iter(fun p->Unix.kill p Sys.sigkill;ignore(Unix.waitpid[]p))[pid;forbidden]));
+    (let alive pid=try ignore(input_line(open_in("/proc/"^string_of_int pid^"/stat")));
+         (* a process that only waits to be collected is not running *)
+         let stat=read_file("/proc/"^string_of_int pid^"/stat")in stat.[String.rindex stat ')'+2]<>'Z'
+       with Sys_error _|End_of_file->false in
+     let gone pid=let until=Unix.gettimeofday()+.2. in
+       while alive pid&&Unix.gettimeofday()<until do Unix.sleepf 0.02 done;not(alive pid)in
+     let left=read_file and mark=Filename.concat directory"left"in
+     let background="sleep 60 >/dev/null 2>&1 </dev/null & echo $! > left; "in
+     let pid()=let p=int_of_string(String.trim(left mark))in Sys.remove mark;p in
+     test"a finished command leaves nothing running"(fun()->
+       let r=call"process.exec"["cwd",str"test:";"command",str(background^"echo done; exit 3");"timeout",num 5]in
+       assert(get"output"r=str"done\n"&&get"exit"r=num 3&&get"timeout"r=bool false);assert(gone(pid())));
+     test"nor does a background job, a stream, or one that ran out of time"(fun()->
+       let job=call"process.exec"["cwd",str"test:";"command",str background;"timeout",num 5;"background",bool true]in
+       Unix.sleepf 0.3;let r=call"process.collect"["id",get"job"job]in
+       assert(get"status"r=str"done"&&get"exit"r=num 0);assert(gone(pid()));
+       ignore(call"process.start"["id",str"left";"cwd",str"test:";"argv",arr[str"/bin/sh";str"-c";str background];"timeout",num 5]);
+       ignore(call"stream.finish"["id",str"left"]);assert(gone(pid()));
+       (* its output is still held: the command is not done until the time is up *)
+       let r=call"process.exec"["cwd",str"test:";"command",str"sleep 60 & echo $! > left";"timeout",num 1]in
+       assert(get"timeout"r=bool true);assert(gone(pid()))));
+    test"listening leaves an existing file alone"(fun()->
+      let kept=Filename.concat directory"kept"in write_file kept"kept";
+      rejects(fun()->try call"socket.listen"["id",str"sock";"path",str"test:kept"]with Unix.Unix_error _->failwith"in use");
+      assert(read_file kept="kept"));
+    test"a listening socket's file goes with its stream"(fun()->
+      let file=Filename.concat directory"s.sock"in
+      ignore(call"socket.listen"["id",str"sock";"path",str"test:s.sock"]);assert(Sys.file_exists file);
+      ignore(call"stream.close"["id",str"sock"]);assert(not(Sys.file_exists file)));
     test"bundle parts stay beside their bundle"(fun()->
       let bundles=Filename.concat directory"bundles"in
       List.iter(fun d->Unix.mkdir d 0o700)[bundles;bundles^"/app.parts";bundles^"/app.parts/folder"];

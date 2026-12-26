@@ -8,17 +8,23 @@ type t = {jobs:(int,child) Hashtbl.t; mutable serial:int}
 let create () = {jobs=Hashtbl.create 4;serial=0}
 let exit_code = function Unix.WEXITED n -> n | Unix.WSIGNALED n | Unix.WSTOPPED n -> 128+n
 let close_input c = if not c.closed_in then (c.closed_in<-true;try Unix.close c.input with _->())
-let reap c = if c.exit=None then
-  (try let pid,status=Unix.waitpid [Unix.WNOHANG] c.pid in if pid<>0 then c.exit<-Some(exit_code status)
-   with Unix.Unix_error(Unix.ECHILD,_,_)->c.exit<-Some 255)
+external ended: int -> bool = "ol_child_ended"
+(* Ends the child's process group and collects the child: once, and in this
+   order. Until the child is collected the group's number is its own, and
+   afterwards it may be anyone's. *)
+let finish c = if c.exit=None then begin
+  (try Unix.kill (-c.pid) Sys.sigkill with Unix.Unix_error _->());
+  (* A just-forked child may not have called setsid yet. *)
+  (try Unix.kill c.pid Sys.sigkill with Unix.Unix_error _->());
+  let rec collect()=try let _,status=Unix.waitpid [] c.pid in exit_code status
+    with Unix.Unix_error(Unix.EINTR,_,_)->collect()|Unix.Unix_error _->255 in
+  c.exit<-Some(collect())
+end
+(* A child is done when it has ended and nothing holds its output any more.
+   What it left running is ended with it. *)
+let reap c = if c.exit=None && c.eof && ended c.pid then finish c
 let stop c =
-  if c.exit=None then begin
-    (try Unix.kill (-c.pid) Sys.sigkill with Unix.Unix_error(Unix.ESRCH,_,_)->());
-    (* A just-forked child may not have called setsid yet. *)
-    (try Unix.kill c.pid Sys.sigkill with Unix.Unix_error(Unix.ESRCH,_,_)->())
-  end;
-  close_input c;
-  if c.exit=None then (try let _,st=Unix.waitpid [] c.pid in c.exit<-Some(exit_code st) with _->());
+  finish c;close_input c;
   if not c.eof then (c.eof<-true;try Unix.close c.output with _->())
 let spawn ?stderr_path ~cwd ~timeout argv =
   check (Array.length argv>0) "empty command";
@@ -63,8 +69,7 @@ let write t c text =
         ignore(Unix.select [] [c.input] [] 0.02);loop off)
   in loop 0
 let wait t c =
-  while not c.eof || c.exit=None do pump (c::children t) 0.05 done;
-  if c.exit=None then (let _,s=Unix.waitpid [] c.pid in c.exit<-Some(exit_code s))
+  while not c.eof || c.exit=None do pump (c::children t) 0.05 done
 let response c =
   obj["exit",(match c.exit with None->`Null | Some n->num n);
       "output",str(utf8_lossy(Buffer.contents c.capture));"truncated",bool c.truncated;"timeout",bool c.timed_out]

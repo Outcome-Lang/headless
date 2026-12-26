@@ -1,5 +1,9 @@
 /* What the OCaml libraries do not offer the host. */
+#include <errno.h>
+#include <signal.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <sqlite3.h>
 #include <caml/mlvalues.h>
 #include <caml/fail.h>
@@ -53,4 +57,16 @@ value ol_sqlite_host(value on)
 {
   host_sql = Bool_val(on);
   return Val_unit;
+}
+
+/* Has this child ended? It is not reaped (WNOWAIT): while its entry is there,
+   its number, which is also its process group's, is nobody else's. */
+value ol_child_ended(value pid)
+{
+  siginfo_t info;
+  int result;
+  info.si_pid = 0;
+  do result = waitid(P_PID, (id_t)Long_val(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+  while (result == -1 && errno == EINTR);
+  return Val_bool(result == -1 || info.si_pid != 0);
 }
