@@ -1,6 +1,7 @@
 (library
  (name olhost)
  (modules bundle codec common machine process framing json_fields http ports)
+ (foreign_stubs (language c) (names host_stubs))
  (libraries headless_core wasmrt zarith sqlite3 yojson unix digestif str))
 (executable
  (name main)

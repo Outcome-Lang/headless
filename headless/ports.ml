@@ -120,50 +120,24 @@ let sql_value=function `Null->D.NULL|`Int n->D.INT(Int64.of_int n)|`Bool b->D.IN
   | `String s->D.TEXT s|_->invalid_arg "SQL parameter type"
 let json_value=function D.NULL-> `Null|D.INT n->num(Int64.to_int n)|D.TEXT s|D.BLOB s->str(utf8_lossy s)
   |D.FLOAT n-> `Float n|D.NONE-> `Null
-(* Reject SQLite statements that can escape mounted path capabilities or
-   override DB resource PRAGMAs (ATTACH, DETACH, PRAGMA, VACUUM, LOAD_EXTENSION).
-   Skips SQL comments, string literals, and quoted identifiers properly. *)
-let check_safe_sql sql =
-  let n = String.length sql in
-  let is_id c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' in
-  let rec skip_line i = if i >= n then n else if sql.[i] = '\n' then i + 1 else skip_line (i + 1) in
-  let rec skip_block i =
-    if i + 1 >= n then n
-    else if sql.[i] = '*' && sql.[i + 1] = '/' then i + 2
-    else skip_block (i + 1)
-  in
-  let rec skip_quoted q i =
-    if i >= n then n
-    else if sql.[i] = q then (if i + 1 < n && sql.[i + 1] = q then skip_quoted q (i + 2) else i + 1)
-    else skip_quoted q (i + 1)
-  in
-  let rec skip_bracket i = if i >= n then n else if sql.[i] = ']' then i + 1 else skip_bracket (i + 1) in
-  let rec go i =
-    if i >= n then ()
-    else
-      match sql.[i] with
-      | '-' when i + 1 < n && sql.[i + 1] = '-' -> go (skip_line (i + 2))
-      | '/' when i + 1 < n && sql.[i + 1] = '*' -> go (skip_block (i + 2))
-      | '\'' -> go (skip_quoted '\'' (i + 1))
-      | '"' -> go (skip_quoted '"' (i + 1))
-      | '`' -> go (skip_quoted '`' (i + 1))
-      | '[' -> go (skip_bracket (i + 1))
-      | c when is_id c ->
-          let j = ref (i + 1) in
-          while !j < n && is_id sql.[!j] do incr j done;
-          let kw = String.uppercase_ascii (String.sub sql i (!j - i)) in
-          (match kw with
-           | "ATTACH" | "DETACH" | "PRAGMA" | "VACUUM" | "LOAD_EXTENSION" ->
-               invalid_arg ("disallowed SQL keyword: " ^ kw)
-           | _ -> ());
-          go !j
-      | _ -> go (i + 1)
-  in
-  go 0
+(* SQLite itself refuses a program's ATTACH, DETACH, VACUUM and PRAGMA
+   (host_stubs.c): they reach files outside the mounted capabilities, or undo
+   the settings below. The host's own statements run inside [host_sql]. *)
+external sqlite_guard:unit->unit="ol_sqlite_guard"
+external sqlite_host:bool->unit="ol_sqlite_host"
+let ()=sqlite_guard()
+let host_sql f=sqlite_host true;protect f(fun()->sqlite_host false)
+let open_db path=
+  let connection=Sqlite3.db_open path in
+  (try
+    host_sql(fun()->rc(Sqlite3.exec connection "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; PRAGMA max_page_count=65536;"));
+    (* never hand out a connection on which the guard does not work *)
+    check(Sqlite3.exec connection "ATTACH ':memory:' AS probe"=Sqlite3.Rc.AUTH)"SQLite is not guarded";
+    connection
+   with e->ignore(Sqlite3.db_close connection);raise e)
 
-let query ?(allow_internal = false) db spec =
+let query db spec =
   let sql = s spec "sql" in
-  if not allow_internal then check_safe_sql sql;
   let statement=Sqlite3.prepare db sql in
   protect(fun()->
     rc(Sqlite3.bind_values statement(List.map sql_value(optional "bindings" [] list spec)));
@@ -387,12 +361,9 @@ let perform t operation arg =
   | "db.open"->
       let id=s arg "id"and p=path t(s arg "path")in
       check(not(Hashtbl.mem t.dbs id)&&Hashtbl.length t.dbs<8) "database handle limit";mkdir(Filename.dirname p);
-      let connection=Sqlite3.db_open p in
-      (try rc(Sqlite3.exec connection "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; PRAGMA max_page_count=65536;");
-        Hashtbl.add t.dbs id connection;obj[]
-       with e->ignore(Sqlite3.db_close connection);raise e)
+      Hashtbl.add t.dbs id(open_db p);obj[]
   | "db.close"->let id=s arg "id"in ignore(Sqlite3.db_close(db t id));Hashtbl.remove t.dbs id;obj[]
-  | "db.script"->let sql=s arg "sql"in check_safe_sql sql;rc(Sqlite3.exec(db t(s arg "id"))sql);obj[]
+  | "db.script"->rc(Sqlite3.exec(db t(s arg "id"))(s arg "sql"));obj[]
   | "db.query"->query(db t(s arg "id"))arg
   | "db.batch"->
       let connection=db t(s arg "id")and commands=list(get "commands" arg)in
@@ -403,7 +374,8 @@ let perform t operation arg =
        with e->ignore(Sqlite3.exec connection "ROLLBACK");raise e)
   | "db.backup"->
       let destination=path t(s arg "path")in check(not(exists destination)) "backup target exists";mkdir(Filename.dirname destination);
-      ignore(query ~allow_internal:true (db t(s arg "id"))(obj["sql",str "VACUUM INTO ?";"bindings",arr[str destination]]));obj[]
+      let connection=db t(s arg "id")in
+      ignore(host_sql(fun()->query connection(obj["sql",str "VACUUM INTO ?";"bindings",arr[str destination]])));obj[]
   | "process.start"->
       let id=s arg "id"and argv=Array.of_list(List.map text(list(get "argv" arg)))in
       check(not(Hashtbl.mem t.streams id)&&Hashtbl.length t.streams<8) "stream handle limit";

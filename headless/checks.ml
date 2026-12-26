@@ -1,8 +1,9 @@
 open Olhost
 open Common
-let count=ref 0
-let test name f=incr count;try f()with e->failwith(name^": "^Printexc.to_string e)
-let rejects f=match f()with _->failwith"unexpected acceptance"|exception Invalid_argument _|exception Failure _|exception Sqlite3.Error _->()
+let count=ref 0 and failed=ref 0
+let test name f=incr count;try f()with e->incr failed;Printf.printf"FAIL %s: %s\n%!"name(Printexc.to_string e)
+exception Accepted
+let rejects f=match f()with _->raise Accepted|exception Invalid_argument _|exception Failure _|exception Sqlite3.Error _->()
 let ()=
   let directory=Filename.temp_file"ol-headless-check-" ""in Unix.unlink directory;Unix.mkdir directory 0o700;
   let ports=Ports.create["test",directory]in
@@ -32,6 +33,43 @@ let ()=
       assert(get"rows"(call"db.query"["id",str"db";"sql",str"SELECT COUNT(*) FROM items"])=arr[arr[num 0]]));
     test"database result cap"(fun()->
       rejects(fun()->call"db.query"["id",str"db";"sql",str"SELECT 1 UNION ALL SELECT 2";"max_rows",num 1]));
+    test"SQL stays in the opened database"(fun()->
+      let outside=Filename.temp_file"ol-headless-outside-" ".sqlite"in
+      protect(fun()->
+        let other=Sqlite3.db_open outside in
+        ignore(Sqlite3.exec other"CREATE TABLE secret(x);INSERT INTO secret VALUES('outside')");
+        ignore(Sqlite3.db_close other);
+        let created=outside^".new"in
+        let script sql=ignore(call"db.script"["id",str"db";"sql",str sql])
+        and query sql=ignore(call"db.query"["id",str"db";"sql",str sql])in
+        List.iter(fun(run,sql)->rejects(fun()->run sql))[
+          script,"ATTACH DATABASE '"^outside^"' AS o";
+          script,"attach/**/'"^outside^"'as o";
+          query,"ATTACH '"^outside^"' AS o";
+          script,"SELECT $a(');ATTACH DATABASE '"^outside^"' AS o;--'";
+          script,"SELECT 1;\n--'\nATTACH '"^created^"' AS o;--'";
+          script,"ATTACH ':memory:' AS o";
+          script,"DETACH main";
+          script,"VACUUM";
+          query,"VACUUM INTO '"^created^"'";
+          script,"PRAGMA max_page_count=1000000";
+          query,"PRAGMA journal_mode=OFF";
+          query,"SELECT * FROM pragma_database_list";
+          query,"SELECT load_extension('"^created^"')"];
+        rejects(fun()->query"SELECT * FROM o.secret");
+        assert(not(Sys.file_exists created));
+        (* words that only look like those statements are ordinary SQL *)
+        script"CREATE TABLE notes(attach TEXT, vacuum TEXT DEFAULT 'pragma')";
+        script"INSERT INTO notes(attach) VALUES('DETACH; ATTACH x')";
+        assert(get"rows"(call"db.query"["id",str"db";"sql",str"SELECT attach, vacuum FROM notes"])
+          =arr[arr[str"DETACH; ATTACH x";str"pragma"]]);
+        assert(get"rows"(call"db.query"["id",str"db";"sql",str"SELECT name FROM pragma_table_info('notes')"])
+          =arr[arr[str"attach"];arr[str"vacuum"]]);
+        (* the host's own copy still works, before and after a refusal *)
+        ignore(call"db.backup"["id",str"db";"path",str"test:copy.sqlite"]);
+        assert(Sys.file_exists(Filename.concat directory"copy.sqlite"));
+        rejects(fun()->script"PRAGMA max_page_count=1000000"))
+        (fun()->List.iter(fun p->try Sys.remove p with _->())[outside;outside^".new"]));
     test"bounded process output"(fun()->
       let r=call"process.exec"["cwd",str"test:";"command",str"printf hello";"timeout",num 5]in
       assert(get"exit"r=num 0&&get"output"r=str"hello"));
@@ -69,6 +107,7 @@ let ()=
       let r=call"temp.directory"["root",str"test"]in
       let p=text(get"path"r)in ignore(call"file.write"["path",str(p^"/owned");"text",str"x"]);
       ignore(call"temp.remove"["path",str p]);assert(not(Sys.file_exists(text(get"native"r)))));
-    Printf.printf"headless: %d generic port checks passed\n%!" !count)
-    (fun()->Ports.close ports;Ports.remove_owned directory)
+    if !failed=0 then Printf.printf"headless: %d generic port checks passed\n%!" !count)
+    (fun()->Ports.close ports;Ports.remove_owned directory);
+  if !failed>0 then(Printf.printf"headless: %d of %d checks FAILED\n%!" !failed !count;exit 1)
 
