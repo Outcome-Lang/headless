@@ -4,5 +4,5 @@
 # The host runs its extracted evaluator and Wasm runtime, and the exporter is
 # built on its compiler. To move to a newer one: change the commit, run
 # tools/build.sh test, and commit the two together.
-repository=https://github.com/the-rooster/outcome-lang.git
+repository=https://github.com/Outcome-Lang/outcome-lang.git
 commit=d47ea814f6d3fc045ac34b280c8642010985646c
