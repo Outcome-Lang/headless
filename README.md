@@ -1,6 +1,6 @@
 # outcome-lang-headless
 
-Experimental headless OS-effect runtime (`olhost`), bundle exporter (`headless_build`), narrowed core slice (`headless_core`), and `std/headless.ol` extracted from [`outcome-lang`](https://github.com/the-rooster/outcome-lang) at commit `cc5247a`.
+Experimental headless OS-effect runtime (`olhost`), bundle exporter (`headless_build`), narrowed core slice (`headless_core`), and `std/headless.ol` extracted from [`outcome-lang`](https://github.com/Outcome-Lang/outcome-lang) at commit `cc5247a`.
 
 ## Layout
 
